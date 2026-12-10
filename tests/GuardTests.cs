@@ -10,10 +10,13 @@ internal sealed class FakePolicy : IGuardPolicy
     internal List<GuardRule> Rules = new List<GuardRule>();
     internal int FailAfter = -1;
     internal bool Available = true;
+    internal int Writes;
     public void CheckAvailable() { if (!Available) throw new IOException("policy unavailable"); }
     public IList<GuardRule> List() { return Rules.ToList(); }
-    public void Add(GuardRule rule) { if (FailAfter == 0) throw new IOException("injected rule write failure"); if (FailAfter > 0) FailAfter--; Rules.Add(rule); }
-    public void Remove(string name) { Rules.RemoveAll(rule => rule.Name == name); }
+    private void BeforeWrite() { if (FailAfter == 0) throw new IOException("injected rule write failure"); if (FailAfter > 0) FailAfter--; Writes++; }
+    public void Add(GuardRule rule) { BeforeWrite(); Rules.Add(rule); }
+    public void Restore(GuardRule rule) { BeforeWrite(); Rules[Rules.FindIndex(existing => existing.Name == rule.Name)] = rule; }
+    public void Remove(string name) { BeforeWrite(); Rules.RemoveAll(rule => rule.Name == name); }
     public void Dispose() { }
 }
 internal static class GuardTests
@@ -24,7 +27,7 @@ internal static class GuardTests
     {
         try {
             var runtime = ProxyRuntime.Prepare(args[0], args[1]);
-            var plan = GuardPlan.Create(runtime);
+            var plan = GuardPlan.Create(runtime.PackageExecutable);
             Check(plan.Programs.Contains(runtime.PackageExecutable) && plan.Programs.Contains(runtime.Node) && plan.Programs.Contains(runtime.Codex), "guard includes installed Codex, CLI and dedicated Node");
             foreach (string path in new[] { @"C:\Program Files\Google\Chrome\Application\chrome.exe", @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", @"C:\Python\python.exe", @"C:\Program Files\Git\bin\git.exe", @"C:\Program Files\WindowsApps\OpenAI.ChatGPT_1.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe", Path.Combine(GuardPlan.PluginRoot,"openai-bundled","chrome","1","extension-host.exe"), Path.Combine(GuardPlan.CodexDataRoot,"bin-extra","node.exe") })
                 Check(!GuardPlan.DedicatedPath(path), "scope excludes " + Path.GetFileName(path) + " / " + Path.GetDirectoryName(path));
@@ -53,6 +56,7 @@ internal static class GuardTests
             policy.FailAfter = 2;
             Reject(() => guard.Install(plan), "partial rule installation prevents application launch");
             Check(policy.Rules.Count==3, "partially installed protection survives interruption");
+            policy.FailAfter = -1;
             var restarted = new NetworkGuard(policy, paths => false, message => { }); restarted.Recover();
             Check(policy.Rules.Count==1 && policy.Rules[0]==foreign, "new helper recovers partial install without touching foreign rules");
             policy.FailAfter = -1; policy.Available = false;

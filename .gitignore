@@ -1,5 +1,6 @@
 # Generated build and reproduction outputs
 /build/
+/build-legacy-hosts/
 /build-icon/
 /build-rainbow/
 /repro-build/

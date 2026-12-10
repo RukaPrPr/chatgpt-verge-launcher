@@ -74,6 +74,17 @@ namespace ChatGptVergeLauncher
             return ProcessFullName(GetCurrentProcess());
         }
 
+        internal static string InstalledPath(string fullName)
+        {
+            uint length = 0;
+            int result = GetPackagePathByFullName(fullName, ref length, null);
+            if (result != InsufficientBuffer) throw new Win32Exception(result);
+            var path = new StringBuilder((int)length);
+            result = GetPackagePathByFullName(fullName, ref length, path);
+            if (result != 0) throw new Win32Exception(result);
+            return path.ToString();
+        }
+
         internal static string ProcessFullName(IntPtr process)
         {
             uint length = 0;
@@ -94,6 +105,8 @@ namespace ChatGptVergeLauncher
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
         private static extern int PackageFamilyNameFromFullName(string fullName, ref uint length, StringBuilder familyName);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetPackagePathByFullName(string fullName, ref uint length, StringBuilder path);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetPackageFullName(IntPtr process, ref uint length, StringBuilder fullName);
         [DllImport("kernel32.dll")]

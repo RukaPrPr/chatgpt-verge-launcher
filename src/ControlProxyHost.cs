@@ -2,8 +2,8 @@ using System;
 using System.Diagnostics;
 using System.Text;
 
-[assembly: System.Reflection.AssemblyVersion("1.0.6.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.6.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.7.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.7.0")]
 
 namespace ChatGptVergeLauncher
 {

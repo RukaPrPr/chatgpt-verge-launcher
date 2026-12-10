@@ -1,5 +1,12 @@
 ﻿# Changelog
 
+## 1.0.7
+
+- 默认使用桌面端的环境代理连接云端 WebSocket，取消启动时的系统 hosts 映射和本机 443 转发器。
+- Codex 专用防火墙规则跨会话保留。普通权限逐条核验，首次安装、规则失效或路径变更时才请求 UAC。修复助手退出后，启动器重新核验并以普通权限启动 Codex。
+- 先补齐新路径的保护，再清理已停止使用的旧路径。运行中的旧组件继续保留规则。诊断工具显示 `PersistentGuardStatus`，并提供 `--remove-firewall-rules` 供停用时清理。
+- 正式程序包提供五个 `1.0.7.0` 版 EXE、Node 预加载脚本和使用说明。迁移步骤见 [README](README.md)，测试结果见 [验证记录](VALIDATION.md)。
+
 ## 1.0.6
 
 ### codex-proxy-6

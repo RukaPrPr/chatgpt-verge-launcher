@@ -19,6 +19,14 @@ namespace ChatGptVergeLauncher
     internal static class RelaySession
     {
         internal const string RelayName = "ChatGPT-DurableRelay.exe";
+#if LEGACY_HOSTS
+        internal static readonly bool UsesHosts = true;
+        internal const string HelperArgument = "--hosts-session";
+#else
+        internal static readonly bool UsesHosts = false;
+        internal const string HelperArgument = "--repair-guard";
+#endif
+        internal const string SessionMutexName = @"Global\ChatGPT-Verge-DurableHosts-v106";
         internal static readonly string StateDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ChatGPT-Verge-Launcher", "DurableRelay");
         private static LaunchLog sessionLog;
         [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint pid);
@@ -88,14 +96,40 @@ namespace ChatGptVergeLauncher
             return prepare();
         }
 
+        private static void StartApplication(LaunchPlan plan, StreamReader reader, StreamWriter writer, Process relay)
+        {
+            if (plan.Guard != null)
+            {
+                writer.WriteLine("GUARD:" + plan.Guard.Encode());
+                if (ReadLine(reader, 30000) != "GUARD_READY") throw new IOException("Codex 网络保护未就绪。");
+            }
+            writer.WriteLine("ENABLE:" + relay.Id);
+            if (ReadLine(reader, 15000) != "READY") throw new IOException("hosts 未就绪。");
+            IPAddress[] addresses = Dns.GetHostAddresses(HostsMapping.Domain);
+            if (addresses.Length == 0) throw new IOException("后台域名没有解析结果。");
+            foreach (IPAddress address in addresses)
+                if (!address.Equals(IPAddress.Loopback)) throw new IOException("后台域名没有仅解析到本机。");
+            CheckNetwork(443);
+            int appPid = plan.Launch();
+            writer.WriteLine("WATCH:" + appPid);
+            if (ReadLine(reader, 15000) != "WATCHING") throw new IOException("未开始退出监控。");
+            Log("ACTIVE appPid=" + appPid + " relayPid=" + relay.Id + " proxyPort=" + plan.ProxyPort);
+        }
+
         internal static void RunPrepared(Func<LaunchPlan> prepare, bool simulateParentExit = false)
         {
             var principal = new WindowsPrincipal(WindowsIdentity.GetCurrent());
             if (principal.IsInRole(WindowsBuiltInRole.Administrator))
-                throw new InvalidOperationException("请直接双击启动器，不要选择“以管理员身份运行”。启动器会为 Codex 专用网络规则和 hosts 管理弹出一次 UAC，应用保持普通权限。");
-            Directory.CreateDirectory(StateDirectory);
+                throw new InvalidOperationException("请直接双击启动器。它会单独申请管理员权限来管理 Codex 网络规则，应用保持普通权限。");
             string instance = Guid.NewGuid().ToString("N");
             sessionLog = LaunchLog.Create(instance, "launcher");
+            if (!UsesHosts)
+            {
+                using (var guard = NetworkGuard.Open())
+                    RunPersistent(prepare, guard, plan => RequestRepair(instance, plan), SessionMutexName);
+                return;
+            }
+            Directory.CreateDirectory(StateDirectory);
             string pipeName = "ChatGPT-Verge-Hosts-" + instance;
             string relayPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, RelayName);
             Process relay = null;
@@ -115,7 +149,7 @@ namespace ChatGptVergeLauncher
                         info.UseShellExecute = true;
                         info.Verb = "runas";
                         info.WindowStyle = ProcessWindowStyle.Hidden;
-                        info.Arguments = "--hosts-session " + pipeName + " " + Process.GetCurrentProcess().Id + " " + (relay == null ? 0 : relay.Id) + " " + instance;
+                        info.Arguments = HelperArgument + " " + pipeName + " " + Process.GetCurrentProcess().Id + " 0 " + instance;
                         elevated = Process.Start(info);
                         if (!connecting.AsyncWaitHandle.WaitOne(30000)) throw new TimeoutException("权限管理进程未连接。");
                         pipe.EndWaitForConnection(connecting);
@@ -127,37 +161,22 @@ namespace ChatGptVergeLauncher
                     {
                         writer.AutoFlush = true;
                         LaunchPlan plan = PrepareAfterRecovery(delegate {
-                            if (ReadLine(reader, 15000) != "PREPARED") throw new IOException("未完成残留映射检查。");
+                            if (ReadLine(reader, 15000) != "PREPARED") throw new IOException("会话准备未完成。");
                         }, prepare);
                         if (plan == null) writer.WriteLine("DONE");
                         else
                         {
-                            int proxyPort = plan.ProxyPort;
                             string ready = Path.Combine(StateDirectory, instance + ".ready.json");
                             var relayInfo = new ProcessStartInfo(relayPath);
                             relayInfo.UseShellExecute = false;
                             relayInfo.CreateNoWindow = true;
-                            relayInfo.Arguments = "--instance " + instance + " --listen-port 443 --proxy-port " + proxyPort + " --ready-file " + PackageLaunch.QuoteArgument(ready);
+                            relayInfo.Arguments = "--instance " + instance + " --listen-port 443 --proxy-port " + plan.ProxyPort + " --ready-file " + PackageLaunch.QuoteArgument(ready);
                             relay = Process.Start(relayInfo);
                             var watch = Stopwatch.StartNew();
                             while (!File.Exists(ready) && !relay.HasExited && watch.ElapsedMilliseconds < 5000) Thread.Sleep(50);
                             if (!File.Exists(ready) || relay.HasExited) throw new IOException("转发进程未就绪。请检查端口占用、会话日志和发布目录 diagnostics 备用记录。会话：" + instance);
                             CheckNetwork(443);
-                            if (plan.Guard != null) {
-                                writer.WriteLine("GUARD:" + plan.Guard.Encode());
-                                if (ReadLine(reader, 30000) != "GUARD_READY") throw new IOException("Codex 网络保护未就绪。");
-                            }
-                            writer.WriteLine("ENABLE:" + relay.Id);
-                            if (ReadLine(reader, 15000) != "READY") throw new IOException("hosts 未就绪。");
-                            IPAddress[] addresses = Dns.GetHostAddresses(HostsMapping.Domain);
-                            if (addresses.Length == 0) throw new IOException("后台域名没有解析结果。");
-                            foreach (IPAddress address in addresses)
-                                if (!address.Equals(IPAddress.Loopback)) throw new IOException("后台域名没有仅解析到本机。");
-                            CheckNetwork(443);
-                            int appPid = plan.Launch();
-                            writer.WriteLine("WATCH:" + appPid);
-                            if (ReadLine(reader, 15000) != "WATCHING") throw new IOException("未开始退出监控。");
-                            Log("ACTIVE appPid=" + appPid + " relayPid=" + relay.Id + " proxyPort=" + proxyPort);
+                            StartApplication(plan, reader, writer, relay);
                             if (simulateParentExit) Environment.Exit(91);
                         }
                         // The elevated helper owns cleanup, including if this launcher crashes.
@@ -185,6 +204,103 @@ namespace ChatGptVergeLauncher
         }
 
         private static string TrackedRelayPath { get { return Path.Combine(StateDirectory, "owned-relay.txt"); } }
+
+        internal static void WithSessionLock(string name, Action action)
+        {
+            using (var mutex = new Mutex(false, name))
+            {
+                bool locked;
+                try { locked = mutex.WaitOne(0); } catch (AbandonedMutexException) { locked = true; }
+                if (!locked) throw new IOException("另一个 Codex 启动器会话仍在运行，请先正常退出。");
+                try { action(); }
+                finally { mutex.ReleaseMutex(); }
+            }
+        }
+
+        internal static void RunPersistent(Func<LaunchPlan> prepare, NetworkGuard guard, Action<GuardPlan> repair, string mutexName)
+        {
+            GuardPlan needsRepair = null;
+            Action checkAndLaunch = delegate
+            {
+                RequireLegacyShutdown(TrackedRelayPath, new HostsTransaction(HostsMapping.SystemPath));
+                LaunchPlan plan = prepare();
+                needsRepair = null;
+                if (plan == null) return;
+                if (plan.Guard == null) throw new IOException("缺少 Codex 网络保护范围。");
+                if (!guard.IsReady(plan.Guard)) { needsRepair = plan.Guard; return; }
+                Log("GUARD_VERIFIED required=" + plan.Guard.Programs.Length * 2 + " persistent=True");
+                int pid = plan.Launch();
+                Log("ACTIVE appPid=" + pid + " transport=env-proxy hosts=unused proxyPort=" + plan.ProxyPort);
+                Process app;
+                try { app = Process.GetProcessById(pid); }
+                catch (ArgumentException) { Log("APP_EXITED before_watch"); return; }
+                using (app) app.WaitForExit();
+                Log("APP_EXITED guard=persistent");
+            };
+            WithSessionLock(mutexName, checkAndLaunch);
+            if (needsRepair == null) return;
+            // The helper takes this same lock, resolves the installed package itself, and exits.
+            Log("GUARD_REPAIR_REQUIRED");
+            repair(needsRepair);
+            WithSessionLock(mutexName, checkAndLaunch);
+            if (needsRepair != null) throw new IOException("修复后复查仍缺少有效的 Codex 防火墙规则。请重新运行启动器。");
+        }
+
+        private static void RequestRepair(string instance, GuardPlan plan)
+        {
+            using (var identity = WindowsIdentity.GetCurrent())
+            {
+                var info = new ProcessStartInfo(Assembly.GetExecutingAssembly().Location);
+                info.UseShellExecute = true;
+                info.Verb = "runas";
+                info.WindowStyle = ProcessWindowStyle.Hidden;
+                string fullName = Path.GetFileName(Path.GetDirectoryName(plan.PackageRoot));
+                info.Arguments = HelperArgument + " " + identity.User.Value + " " + instance + " " + PackageLaunch.QuoteArgument(fullName);
+                try
+                {
+                    using (var helper = Process.Start(info))
+                    {
+                        helper.WaitForExit();
+                        if (helper.ExitCode == 6) throw new IOException("请用当前 Windows 账户授权，以便规则与 Codex 属于同一账户。");
+                        if (helper.ExitCode != 0) throw new IOException("未能修复 Codex 防火墙规则。诊断日志：" + LaunchLog.PathFor(instance, "guard", helper.Id));
+                    }
+                }
+                catch (System.ComponentModel.Win32Exception error)
+                {
+                    if (error.NativeErrorCode == 1223) throw new IOException("已取消防火墙授权，Codex 未启动。", error);
+                    throw;
+                }
+            }
+        }
+
+        internal static int RepairElevated(string ownerSid, string token, string packageFullName)
+        {
+            Guid instance;
+            if (UsesHosts || !Guid.TryParseExact(token, "N", out instance)) return 4;
+            using (var identity = WindowsIdentity.GetCurrent())
+            {
+                if (!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator)) return 4;
+                if (identity.User.Value != ownerSid) return 6;
+            }
+            try
+            {
+                sessionLog = LaunchLog.Create(token, "guard");
+                WithSessionLock(SessionMutexName, delegate {
+                    RequireLegacyShutdown(TrackedRelayPath, new HostsTransaction(HostsMapping.SystemPath));
+                    var plan = GuardPlan.ForInstalledPackage(packageFullName);
+                    using (var guard = NetworkGuard.Open()) guard.Repair(plan);
+                });
+                return 0;
+            }
+            catch (Exception error) { Log("GUARD_REPAIR_FAILED " + error.Message); return 4; }
+        }
+
+        internal static void RequireLegacyShutdown(string trackedRelay, HostsTransaction transaction)
+        {
+            // Read only the old launcher's ownership records. The hosts file can be locked.
+            if (File.Exists(trackedRelay) || transaction.HasPending)
+                throw new IOException("旧版启动器还有转发或恢复记录。请从托盘正常退出旧版；若已退出仍有此提示，请用旧版诊断程序 --restore-hosts 完成恢复后再试。");
+        }
 
         internal static void WatchApplication(Process app, Process relay)
         {
@@ -219,11 +335,46 @@ namespace ChatGptVergeLauncher
             File.Delete(TrackedRelayPath);
         }
 
+        private static void ServeApplication(StreamReader reader, StreamWriter writer, NetworkGuard guard, ref Process relay)
+        {
+            writer.WriteLine("PREPARED");
+            string command = ReadLine(reader, 30000);
+            if (command == "DONE") return;
+            if (command.StartsWith("GUARD:", StringComparison.Ordinal))
+            {
+                guard.Install(GuardPlan.Decode(command.Substring(6)));
+                writer.WriteLine("GUARD_READY");
+                command = ReadLine(reader, 60000);
+                if (command == "DONE") return;
+            }
+            int relayPid;
+            if (!command.StartsWith("ENABLE:", StringComparison.Ordinal) || !Int32.TryParse(command.Substring(7), out relayPid)) throw new IOException("无效的启用请求。");
+            relay = Process.GetProcessById(relayPid);
+            if (!String.Equals(relay.MainModule.FileName, Path.Combine(AppDomain.CurrentDomain.BaseDirectory, RelayName), StringComparison.OrdinalIgnoreCase)) throw new IOException("转发进程身份不匹配。");
+            Directory.CreateDirectory(StateDirectory);
+            File.WriteAllLines(TrackedRelayPath, new[] { relay.Id.ToString(), relay.StartTime.ToUniversalTime().Ticks.ToString() });
+            HostsMapping.Set(true);
+            Log("MAPPING_ENABLED");
+            writer.WriteLine("READY");
+            command = ReadLine(reader, 60000);
+            int appPid;
+            if (!command.StartsWith("WATCH:", StringComparison.Ordinal) || !Int32.TryParse(command.Substring(6), out appPid)) throw new IOException("未收到应用进程。");
+            using (Process app = Process.GetProcessById(appPid))
+            {
+                // Hold the process handles before acknowledging the watch.
+                IntPtr appHandle = app.Handle;
+                IntPtr relayHandle = relay.Handle;
+                writer.WriteLine("WATCHING");
+                WatchApplication(app, relay);
+            }
+            Log("APP_EXITED");
+        }
+
         internal static int Elevated(string pipeName, string parentText, string relayText, string token)
         {
             int parentPid, relayPid;
             Guid instance;
-            if (!Guid.TryParseExact(token, "N", out instance) || pipeName != "ChatGPT-Verge-Hosts-" + token ||
+            if (!UsesHosts || !Guid.TryParseExact(token, "N", out instance) || pipeName != "ChatGPT-Verge-Hosts-" + token ||
                 !Int32.TryParse(parentText, out parentPid) || !Int32.TryParse(relayText, out relayPid) ||
                 !new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator)) return 4;
             Process relay = null;
@@ -231,7 +382,7 @@ namespace ChatGptVergeLauncher
             bool locked = false;
             bool cleanup = false;
             bool failed = false;
-            using (var mutex = new Mutex(false, @"Global\ChatGPT-Verge-DurableHosts-v106"))
+            using (var mutex = new Mutex(false, SessionMutexName))
             using (var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous))
             {
                 try
@@ -247,43 +398,14 @@ namespace ChatGptVergeLauncher
                         {
                             sessionLog = LaunchLog.Create(token, "hosts");
                             try { locked = mutex.WaitOne(0); } catch (AbandonedMutexException) { locked = true; }
-                            if (!locked) throw new IOException("已有其他转发会话管理 hosts。");
+                            if (!locked) throw new IOException("另一个 Codex 启动器会话仍在运行，请先正常退出。");
                             guard = NetworkGuard.Open();
                             guard.Recover();
                             cleanup = true;
                             HostsMapping.Set(false);
                             RecoverRelay();
                             Log("STALE_MAPPING_CLEARED");
-                            writer.WriteLine("PREPARED");
-                            string command = ReadLine(reader, 30000);
-                            if (command.StartsWith("GUARD:", StringComparison.Ordinal)) {
-                                guard.Install(GuardPlan.Decode(command.Substring(6)));
-                                writer.WriteLine("GUARD_READY");
-                                command = ReadLine(reader, 30000);
-                            }
-                            if (command != "DONE")
-                            {
-                                if (!command.StartsWith("ENABLE:", StringComparison.Ordinal) || !Int32.TryParse(command.Substring(7), out relayPid)) throw new IOException("无效的启用请求。");
-                                relay = Process.GetProcessById(relayPid);
-                                if (!String.Equals(relay.MainModule.FileName, Path.Combine(AppDomain.CurrentDomain.BaseDirectory, RelayName), StringComparison.OrdinalIgnoreCase)) throw new IOException("转发进程身份不匹配。");
-                                Directory.CreateDirectory(StateDirectory);
-                                File.WriteAllLines(TrackedRelayPath, new[] { relay.Id.ToString(), relay.StartTime.ToUniversalTime().Ticks.ToString() });
-                                HostsMapping.Set(true);
-                                Log("MAPPING_ENABLED");
-                                writer.WriteLine("READY");
-                                command = ReadLine(reader, 60000);
-                                int appPid;
-                                if (!command.StartsWith("WATCH:", StringComparison.Ordinal) || !Int32.TryParse(command.Substring(6), out appPid)) throw new IOException("未收到应用进程。");
-                                using (Process app = Process.GetProcessById(appPid))
-                                {
-                                    // Hold handles before acknowledgement: PID reuse cannot retarget cleanup.
-                                    IntPtr appHandle = app.Handle;
-                                    IntPtr relayHandle = relay.Handle;
-                                    writer.WriteLine("WATCHING");
-                                    WatchApplication(app, relay);
-                                }
-                                Log("APP_EXITED");
-                            }
+                            ServeApplication(reader, writer, guard, ref relay);
                         }
                         catch (Exception error)
                         {
@@ -307,7 +429,7 @@ namespace ChatGptVergeLauncher
                         if (!removed)
                         {
                             failed = true;
-                            MessageBox.Show("hosts 自动撤销失败。请保留启动器文件，使用诊断程序 --restore-hosts 恢复。转发进程将保留。", "ChatGPT Verge 1.0.6", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            MessageBox.Show("hosts 自动撤销失败。请保留启动器文件，使用诊断程序 --restore-hosts 恢复。转发进程将保留。", "ChatGPT Verge Launcher", MessageBoxButtons.OK, MessageBoxIcon.Error);
                         }
                     }
                     if (relay != null)

@@ -52,14 +52,27 @@ namespace ChatGptVergeLauncher
             foreach (string child in Directory.GetDirectories(directory)) Collect(child, programs);
         }
 
-        internal static GuardPlan Create(RuntimePaths runtime)
+        internal static GuardPlan Create(string packageExecutable)
         {
-            if (!DedicatedPath(runtime.PackageExecutable)) throw new IOException("此修订版只处理 OpenAI.Codex 商店程序包。");
+            string packages = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WindowsApps");
+            if (!DedicatedPath(packageExecutable) || !Within(packageExecutable, packages) || !File.Exists(packageExecutable))
+                throw new IOException("此修订版只处理已安装的 OpenAI.Codex 商店程序包。");
             var programs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            string packageRoot = Path.GetDirectoryName(runtime.PackageExecutable);
+            string folder = Path.GetFullPath(packageExecutable).Substring(packages.Length + 1).Split('\\')[0];
+            string packageRoot = Path.Combine(packages, folder, "app");
             foreach (string root in new[] { packageRoot, Path.Combine(CodexDataRoot, "bin"), Path.Combine(CodexDataRoot, "runtimes"), PluginRoot }) Collect(root, programs);
+            if (!programs.Contains(Path.GetFullPath(packageExecutable))) throw new IOException("扫描期间 Codex 主程序路径发生变化，请重新启动。");
             var plan = new GuardPlan { PackageRoot = packageRoot, Programs = programs.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToArray() };
             plan.Validate(); return plan;
+        }
+
+        internal static GuardPlan ForInstalledPackage(string fullName)
+        {
+            if (PackageIdentity.FamilyFromFullName(fullName) != "OpenAI.Codex_2p2nqsd0c76g0")
+                throw new IOException("只允许修复已安装的 OpenAI.Codex 程序包规则。");
+            var app = PackagedApp.Read(fullName, PackageIdentity.InstalledPath(fullName));
+            if (app == null) throw new IOException("无法确认当前 Codex 程序包，请重新启动。");
+            return Create(app.ExecutablePath);
         }
 
         internal void Validate()
@@ -95,6 +108,7 @@ namespace ChatGptVergeLauncher
         public int Protocol;
         public int Profiles;
         public string RemoteAddresses;
+        public bool HasScopeRestrictions;
     }
 
     internal interface IGuardPolicy : IDisposable
@@ -102,6 +116,7 @@ namespace ChatGptVergeLauncher
         void CheckAvailable();
         IList<GuardRule> List();
         void Add(GuardRule rule);
+        void Restore(GuardRule rule);
         void Remove(string name);
     }
 
@@ -117,20 +132,32 @@ namespace ChatGptVergeLauncher
         public IList<GuardRule> List()
         {
             var result = new List<GuardRule>();
+            string owner = NetworkGuard.OwnerGroup;
             foreach (dynamic rule in policy.Rules) {
                 try {
-                    result.Add(new GuardRule { Name = (string)rule.Name, Program = (string)rule.ApplicationName, Group = (string)rule.Grouping,
+                    string group = (string)rule.Grouping;
+                    result.Add(new GuardRule { Name = (string)rule.Name, Program = (string)rule.ApplicationName, Group = group,
                         Enabled = (bool)rule.Enabled, Direction = (int)rule.Direction, Action = (int)rule.Action, Protocol = (int)rule.Protocol,
-                        Profiles = (int)rule.Profiles, RemoteAddresses = (string)rule.RemoteAddresses });
+                        Profiles = (int)rule.Profiles, RemoteAddresses = (string)rule.RemoteAddresses,
+                        HasScopeRestrictions = group == owner && HasScopeRestrictions(rule) });
                 } finally { Marshal.ReleaseComObject(rule); }
             }
             return result;
+        }
+        private static bool HasScopeRestrictions(dynamic rule)
+        {
+            var interfaces = (Array)rule.Interfaces;
+            return (string)rule.LocalAddresses != "*" || !String.Equals((string)rule.InterfaceTypes, "All", StringComparison.OrdinalIgnoreCase) ||
+                (interfaces != null && interfaces.Length != 0) || !String.IsNullOrEmpty((string)rule.ServiceName) ||
+                !String.IsNullOrEmpty((string)rule.LocalAppPackageId) || !String.IsNullOrEmpty((string)rule.LocalUserOwner) ||
+                !String.IsNullOrEmpty((string)rule.LocalUserAuthorizedList) || !String.IsNullOrEmpty((string)rule.RemoteUserAuthorizedList) ||
+                !String.IsNullOrEmpty((string)rule.RemoteMachineAuthorizedList) || (int)rule.SecureFlags != 0;
         }
         internal static dynamic DetachedRule(GuardRule rule)
         {
             dynamic value = Activator.CreateInstance(Type.GetTypeFromProgID("HNetCfg.FWRule", true));
             value.Name = rule.Name; value.Grouping = rule.Group;
-            value.Description = "Codex-only direct-network block. Local proxy and IPC remain available. Managed by ChatGPT Verge Launcher 1.0.6.";
+            value.Description = "Codex-only direct-network block. Local proxy and IPC remain available. Managed by ChatGPT Verge Launcher.";
             value.ApplicationName = rule.Program; value.Protocol = rule.Protocol;
             value.Direction = rule.Direction; value.Action = rule.Action; value.Profiles = rule.Profiles;
             value.RemoteAddresses = rule.RemoteAddresses; value.Enabled = rule.Enabled;
@@ -141,6 +168,38 @@ namespace ChatGptVergeLauncher
             dynamic value = DetachedRule(rule);
             try { policy.Rules.Add(value); } finally { Marshal.ReleaseComObject(value); }
         }
+        public void Restore(GuardRule rule)
+        {
+            dynamic value = policy.Rules.Item(rule.Name);
+            try { RestoreSettings(value, rule); }
+            finally { Marshal.ReleaseComObject(value); }
+        }
+        internal static void RestoreSettings(dynamic value, GuardRule rule)
+        {
+            if ((string)value.Name != rule.Name || (string)value.Grouping != rule.Group ||
+                !String.Equals((string)value.ApplicationName, rule.Program, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("防火墙规则身份已变更，无法修复：" + rule.Name);
+            // Edit the existing rule in place so a running component never loses its rule during repair.
+            value.Action = rule.Action;
+            value.RemoteAddresses = rule.RemoteAddresses;
+            value.Direction = rule.Direction;
+            value.Enabled = true;
+            int protocol = (int)value.Protocol;
+            if (protocol == 6 || protocol == 17) { value.LocalPorts = "*"; value.RemotePorts = "*"; }
+            if (protocol == 1 || protocol == 58) value.IcmpTypesAndCodes = "*";
+            value.Protocol = rule.Protocol;
+            value.Profiles = rule.Profiles;
+            value.LocalAddresses = "*";
+            value.InterfaceTypes = "All";
+            if (value.Interfaces != null) value.Interfaces = null;
+            if (!String.IsNullOrEmpty((string)value.ServiceName)) value.ServiceName = null;
+            if (!String.IsNullOrEmpty((string)value.LocalAppPackageId)) value.LocalAppPackageId = null;
+            if (!String.IsNullOrEmpty((string)value.LocalUserOwner)) value.LocalUserOwner = null;
+            if (!String.IsNullOrEmpty((string)value.LocalUserAuthorizedList)) value.LocalUserAuthorizedList = null;
+            if (!String.IsNullOrEmpty((string)value.RemoteUserAuthorizedList)) value.RemoteUserAuthorizedList = null;
+            if (!String.IsNullOrEmpty((string)value.RemoteMachineAuthorizedList)) value.RemoteMachineAuthorizedList = null;
+            if ((int)value.SecureFlags != 0) value.SecureFlags = 0;
+        }
         public void Remove(string name) { policy.Rules.Remove(name); }
         public void Dispose() { Marshal.ReleaseComObject(policy); }
     }
@@ -148,7 +207,12 @@ namespace ChatGptVergeLauncher
     internal sealed class NetworkGuard : IDisposable
     {
         internal const string NonLoopback = "0.0.0.0-126.255.255.255,128.0.0.0-255.255.255.255,::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
-        internal static string OwnerGroup { get { return "ChatGPT Verge Codex 1.0.6 " + WindowsIdentity.GetCurrent().User.Value; } }
+        // The group and rule-name prefix identify rules installed since 1.0.6, including across launcher upgrades.
+        internal static readonly string OwnerGroup = GetOwnerGroup();
+        private static string GetOwnerGroup()
+        {
+            using (var identity = WindowsIdentity.GetCurrent()) return "ChatGPT Verge Codex 1.0.6 " + identity.User.Value;
+        }
         private readonly IGuardPolicy policy;
         private readonly Func<IEnumerable<string>, bool> running;
         private readonly Action<string> log;
@@ -167,14 +231,69 @@ namespace ChatGptVergeLauncher
         {
             return String.Equals(actual.Program, expected.Program, StringComparison.OrdinalIgnoreCase) && actual.Name == expected.Name &&
                 actual.Group == expected.Group && actual.Enabled && actual.Direction == expected.Direction && actual.Action == 0 && actual.Protocol == 256 &&
-                (actual.Profiles & 7) == 7 && String.Equals(actual.RemoteAddresses, NonLoopback, StringComparison.OrdinalIgnoreCase);
+                (actual.Profiles & 7) == 7 && !actual.HasScopeRestrictions && String.Equals(actual.RemoteAddresses, NonLoopback, StringComparison.OrdinalIgnoreCase);
         }
-        private IList<GuardRule> Owned()
+        private IList<GuardRule> Owned() { return Owned(policy.List()); }
+        private static IList<GuardRule> Owned(IList<GuardRule> snapshot)
         {
-            var owned = policy.List().Where(rule => rule.Group == OwnerGroup).ToList();
-            foreach (var rule in owned) if (!GuardPlan.DedicatedPath(rule.Program) || (rule.Direction != 1 && rule.Direction != 2) || rule.Name != NameFor(rule.Program, rule.Direction))
-                throw new IOException("网络保护规则身份不匹配；未删除规则：" + rule.Name);
+            string group = OwnerGroup;
+            var owned = snapshot.Where(rule => rule.Group == group).ToList();
+            var names = snapshot.ToLookup(rule => rule.Name, StringComparer.OrdinalIgnoreCase);
+            foreach (var rule in owned) {
+                if (!GuardPlan.DedicatedPath(rule.Program) || (rule.Name != NameFor(rule.Program, 1) && rule.Name != NameFor(rule.Program, 2)))
+                    throw new IOException("网络保护规则身份不匹配；未删除规则：" + rule.Name);
+                if (names[rule.Name].Count() != 1) throw new IOException("防火墙规则重名，无法安全管理：" + rule.Name);
+            }
             return owned;
+        }
+
+        private sealed class Changes
+        {
+            internal readonly List<GuardRule> Missing = new List<GuardRule>();
+            internal readonly List<GuardRule> Damaged = new List<GuardRule>();
+            internal readonly List<GuardRule> Obsolete = new List<GuardRule>();
+            internal bool Ready { get { return Missing.Count == 0 && Damaged.Count == 0 && Obsolete.Count == 0; } }
+        }
+
+        private Changes Inspect(GuardPlan plan)
+        {
+            plan.Validate();
+            policy.CheckAvailable();
+            var snapshot = policy.List();
+            var owned = Owned(snapshot);
+            var names = snapshot.ToLookup(rule => rule.Name, StringComparer.OrdinalIgnoreCase);
+            var changes = new Changes();
+            var paths = new HashSet<string>(plan.Programs, StringComparer.OrdinalIgnoreCase);
+            foreach (string path in paths) {
+                foreach (int direction in new[] { 1, 2 }) {
+                    var expected = RuleFor(path, direction);
+                    var actual = names[expected.Name].FirstOrDefault();
+                    if (actual == null) changes.Missing.Add(expected);
+                    else if (actual.Group != expected.Group) throw new IOException("防火墙规则名称已被其他规则使用：" + expected.Name);
+                    else if (!Matches(actual, expected)) changes.Damaged.Add(expected);
+                }
+            }
+            foreach (var obsolete in owned.Where(rule => !paths.Contains(rule.Program)).GroupBy(rule => rule.Program, StringComparer.OrdinalIgnoreCase)) {
+                if (!running(new[] { obsolete.Key })) changes.Obsolete.AddRange(obsolete);
+            }
+            return changes;
+        }
+
+        internal bool IsReady(GuardPlan plan) { return Inspect(plan).Ready; }
+
+        internal void Repair(GuardPlan plan)
+        {
+            var changes = Inspect(plan);
+            if (changes.Ready) return;
+            foreach (var rule in changes.Missing) policy.Add(rule);
+            foreach (var rule in changes.Damaged) policy.Restore(rule);
+            // Verify the new version's complete coverage before retiring any old paths.
+            var verified = Inspect(plan);
+            if (verified.Missing.Count != 0 || verified.Damaged.Count != 0)
+                throw new IOException("写入后未能确认所有 Codex 程序的网络保护。");
+            foreach (var rule in verified.Obsolete) policy.Remove(rule.Name);
+            if (verified.Obsolete.Count != 0 && !IsReady(plan)) throw new IOException("Codex 防火墙规则更新未完成，请重试。");
+            log("GUARD_REPAIRED added=" + changes.Missing.Count + " replaced=" + changes.Damaged.Count + " retired=" + verified.Obsolete.Count);
         }
         internal void Recover()
         {

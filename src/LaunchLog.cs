@@ -9,7 +9,11 @@ namespace ChatGptVergeLauncher
 {
     internal sealed class LaunchLog
     {
-        internal const string Revision = "codex-proxy-6";
+#if LEGACY_HOSTS
+        internal const string Revision = "codex-proxy-7-legacy-hosts";
+#else
+        internal const string Revision = "codex-proxy-7";
+#endif
         internal static readonly string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".chatgpt-verge-launcher", "logs");
         private readonly object gate = new object();
         internal readonly string FilePath;
@@ -28,7 +32,7 @@ namespace ChatGptVergeLauncher
         {
             Guid parsed;
             if (!Guid.TryParseExact(instance, "N", out parsed)) throw new ArgumentException("Invalid log session.");
-            if (role != "launcher" && role != "hosts" && role != "relay") throw new ArgumentException("Invalid log role.");
+            if (role != "launcher" && role != "hosts" && role != "relay" && role != "guard") throw new ArgumentException("Invalid log role.");
             return Path.Combine(Root, instance, role + "-" + pid + ".log");
         }
 

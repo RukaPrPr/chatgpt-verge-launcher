@@ -7,17 +7,24 @@ using System.Management;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("ChatGPT Verge Launcher")]
-[assembly: AssemblyDescription("Starts the Microsoft Store ChatGPT app through a local Verge proxy.")]
+#if LEGACY_HOSTS
+[assembly: AssemblyInformationalVersion("1.0.7-legacy-hosts")]
+[assembly: AssemblyDescription("Codex launcher with the legacy hosts relay.")]
+#else
+[assembly: AssemblyInformationalVersion("1.0.7")]
+[assembly: AssemblyDescription("Starts Microsoft Store Codex through a local Verge proxy with persistent firewall protection.")]
+#endif
 [assembly: AssemblyCompany("Local utility")]
 [assembly: AssemblyProduct("ChatGPT Verge Launcher")]
 [assembly: AssemblyCopyright("Copyright (c) 2026")]
-[assembly: AssemblyVersion("1.0.6.0")]
-[assembly: AssemblyFileVersion("1.0.6.0")]
+[assembly: AssemblyVersion("1.0.7.0")]
+[assembly: AssemblyFileVersion("1.0.7.0")]
 
 namespace ChatGptVergeLauncher
 {
@@ -50,15 +57,24 @@ namespace ChatGptVergeLauncher
         [STAThread]
         private static int Main(string[] args)
         {
-            if (args.Length == 5 && args[0] == "--hosts-session")
+            if (!RelaySession.UsesHosts && args.Length == 4 && args[0] == RelaySession.HelperArgument)
+                return RelaySession.RepairElevated(args[1], args[2], args[3]);
+            if (RelaySession.UsesHosts && args.Length == 5 && args[0] == RelaySession.HelperArgument)
                 return RelaySession.Elevated(args[1], args[2], args[3], args[4]);
-            if (HasArgument(args, "--hosts-session")) return 4;
+            if (HasArgument(args, "--hosts-session") || HasArgument(args, "--guard-session") || HasArgument(args, "--repair-guard")) return 4;
+            if (HasArgument(args, "--remove-firewall-rules"))
+                return !RelaySession.UsesHosts && args.Length == 1 ? RemoveFirewallRules() : 4;
             if (args.Length == 1 && args[0] == "--lifecycle-probe") { Thread.Sleep(2500); return 0; }
             // The package bridge runs while the outer launcher still owns the mutex.
             if (args.Length == 4 && args[0] == "--launch-packaged")
                 return PackageLaunch.Reply(args[3], delegate { return LaunchInsidePackage(args[1], args[2]); });
             if (HasArgument(args, "--launch-packaged")) return 4;
             if (HasArgument(args, "--diagnose")) return RunDiagnostics();
+            if (!RelaySession.UsesHosts && (HasArgument(args, "--restore-hosts") || HasArgument(args, "--validate-durable")))
+            {
+                Console.Error.WriteLine("恢复旧会话的 hosts 映射时，请使用对应旧版本的诊断程序 --restore-hosts。");
+                return 4;
+            }
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
@@ -68,6 +84,11 @@ namespace ChatGptVergeLauncher
             {
                 if (!createdNew)
                 {
+                    if (!RelaySession.UsesHosts)
+                    {
+                        MessageBox.Show("已有启动器会话正在运行。若要切换版本，请从系统托盘完全退出 Codex，等旧启动器结束后再打开此版本。", WindowTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        return 5;
+                    }
                     var current = FindChatGptPackage();
                     if (current != null) ActivateExistingWindow(InspectExistingChatGpt(current.ExecutablePath, "").ProcessIds);
                     return 5;
@@ -103,13 +124,12 @@ namespace ChatGptVergeLauncher
             Action notify = null;
             try
             {
-                // Recovery is acknowledged by the elevated helper before any early-return checks.
                 RelaySession.RunPrepared(delegate {
                     PackagedApp app = FindChatGptPackage();
                     if (app == null || !File.Exists(app.ExecutablePath))
                     {
                         result = 1;
-                        notify = delegate { ShowError("未找到微软商店版 ChatGPT。请先安装或更新后重试。上次会话残留已检查并清理。"); };
+                        notify = delegate { ShowError("未找到微软商店版 Codex。请先安装或更新后重试。"); };
                         return null;
                     }
                     ProxyEndpoint proxy = DiscoverVergeProxy();
@@ -117,31 +137,30 @@ namespace ChatGptVergeLauncher
                     {
                         result = 2;
                         notify = delegate { ShowError("未检测到可用的本地 Verge mixed 代理：http://" + ProxyHost + ":" + proxy.Port +
-                            "\r\n来源：" + proxy.Source + "\r\n\r\n上次会话残留已检查并清理。请启动 Clash Verge Rev 后重试。"); };
+                            "\r\n来源：" + proxy.Source + "\r\n\r\n请启动 Clash Verge Rev 后重试。"); };
                         return null;
                     }
                     if (InspectExistingChatGpt(app.ExecutablePath, BuildProxyArgument(proxy.Port)).IsRunning)
                     {
                         result = 3;
-                        notify = delegate { MessageBox.Show("ChatGPT 已经在运行。上次会话残留已检查并清理。\r\n\r\n请先从托盘完全退出 ChatGPT，再运行本启动器，以应用代理设置。启动器不会强制结束现有任务。",
+                        notify = delegate { MessageBox.Show("Codex 已经在运行。请先从托盘完全退出，再运行本启动器以应用代理设置。",
                             WindowTitle, MessageBoxButtons.OK, MessageBoxIcon.Information); };
                         return null;
                     }
                     RuntimePaths runtime = ProxyRuntime.Prepare(AppDomain.CurrentDomain.BaseDirectory, app.ExecutablePath);
-                    GuardPlan guard = GuardPlan.Create(runtime);
+                    GuardPlan guard = GuardPlan.Create(runtime.PackageExecutable);
                     return new RelaySession.LaunchPlan(proxy.Port, delegate {
                         return Int32.Parse(PackageLaunch.RunWithReply(app, Assembly.GetExecutingAssembly().Location,
                             "--launch-packaged", app.FullName, proxy.Port.ToString(CultureInfo.InvariantCulture)), CultureInfo.InvariantCulture);
                     }, guard);
                 });
-                // Do not leave the helper waiting for IPC while a user reads a dialog.
                 if (notify != null) notify();
                 return result;
             }
             catch (Exception exception)
             {
-                ShowError("ChatGPT 启动或恢复失败。\r\n\r\n" + exception.Message +
-                    "\r\n\r\n请保留完整发布目录及恢复记录，运行诊断程序检查。取消 UAC 时，启动器无法清理系统 hosts。");
+                ShowError("Codex 启动或恢复失败。\r\n\r\n" + exception.Message +
+                    "\r\n\r\n请保留完整发布目录及会话记录，使用诊断程序 --diagnose 检查。");
                 return 4;
             }
         }
@@ -175,6 +194,28 @@ namespace ChatGptVergeLauncher
             }
         }
 
+        private static int RemoveFirewallRules()
+        {
+            using (var identity = WindowsIdentity.GetCurrent()) {
+                if (!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator)) {
+                    Console.Error.WriteLine("请以当前 Windows 账户的管理员权限打开终端，再运行诊断程序 --remove-firewall-rules。");
+                    return 4;
+                }
+            }
+            try {
+                RelaySession.WithSessionLock(RelaySession.SessionMutexName, delegate {
+                    var policy = new WindowsGuardPolicy();
+                    using (var guard = new NetworkGuard(policy, NetworkGuard.AnyRunning, Console.WriteLine)) {
+                        guard.Recover();
+                        int retained = 0;
+                        foreach (var rule in policy.List()) if (rule.Group == NetworkGuard.OwnerGroup) retained++;
+                        Console.WriteLine("仍为运行中的 Codex 沙箱服务保留的规则数：" + retained);
+                    }
+                });
+                return 0;
+            } catch (Exception error) { Console.Error.WriteLine(error.Message); return 4; }
+        }
+
         private static int RunDiagnostics()
         {
             PackagedApp app = FindChatGptPackage();
@@ -185,22 +226,33 @@ namespace ChatGptVergeLauncher
                 ? InspectExistingChatGpt(executable, ProxyServerArgument(proxyEndpoint.Port))
                 : new ExistingAppState();
 
-            Console.WriteLine("LauncherVersion=1.0.6");
+            Console.WriteLine("LauncherVersion=1.0.7");
             Console.WriteLine("BuildRevision=" + LaunchLog.Revision);
             try { LaunchLog.PrintDiagnostics(RelaySession.StateDirectory); }
             catch (IOException error) { Console.WriteLine("LogDiagnosticsFailed=" + error.Message); }
             catch (UnauthorizedAccessException error) { Console.WriteLine("LogDiagnosticsFailed=" + error.Message); }
-            Console.WriteLine("HostsTransactionDirectory=" + new HostsTransaction(HostsMapping.SystemPath).RecoveryDirectory);
-            Console.WriteLine("HostsTransactionPending=" + new HostsTransaction(HostsMapping.SystemPath).HasPending);
-            Console.WriteLine("DurableRelay=" + Path.Combine(AppDomain.CurrentDomain.BaseDirectory, RelaySession.RelayName));
-            Console.WriteLine("DurableRelayFound=" + File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, RelaySession.RelayName)));
-            try { Console.WriteLine("DurableHostsEnabled=" + HostsMapping.IsEnabled()); }
-            catch (IOException error) { Console.WriteLine("DurableHostsEnabled=Unknown; " + error.Message); }
-            Console.WriteLine("HostsLifecycle=OneUacHelperPerSession;CleanupOnAppExit;RecoverBeforePreflight;JournaledReplace");
+            if (RelaySession.UsesHosts)
+            {
+                Console.WriteLine("HostsTransactionDirectory=" + new HostsTransaction(HostsMapping.SystemPath).RecoveryDirectory);
+                Console.WriteLine("HostsTransactionPending=" + new HostsTransaction(HostsMapping.SystemPath).HasPending);
+                Console.WriteLine("DurableRelay=" + Path.Combine(AppDomain.CurrentDomain.BaseDirectory, RelaySession.RelayName));
+                Console.WriteLine("DurableRelayFound=" + File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, RelaySession.RelayName)));
+                try { Console.WriteLine("DurableHostsEnabled=" + HostsMapping.IsEnabled()); }
+                catch (IOException error) { Console.WriteLine("DurableHostsEnabled=Unknown; " + error.Message); }
+                Console.WriteLine("HostsLifecycle=OneUacHelperPerSession;CleanupOnAppExit;RecoverBeforePreflight;JournaledReplace");
+            }
+            else
+            {
+                Console.WriteLine("HostsLifecycle=Unused");
+                Console.WriteLine("CloudTransport=DesktopWebSocketViaHttpsProxy");
+                Console.WriteLine("ElevatedHelper=OnlyWhenFirewallRulesNeedRepair");
+            }
             Console.WriteLine("NodeUseEnvProxy=1");
             Console.WriteLine("ProxyRuntimeOverrides=CODEX_CLI_PATH,CODEX_BROWSER_USE_NODE_PATH,CODEX_NODE_REPL_PATH");
             Console.WriteLine("BrowserBackends=iab,mcpapps;ExternalChromeControl=DisabledInCodexRuntime");
-            Console.WriteLine("NetworkGuard=CodexDedicatedExecutablePathsOnly;SharedProgramsNotModified;PersistentUntilSafeCleanup");
+            Console.WriteLine(RelaySession.UsesHosts ? "NetworkGuard=CodexDedicatedExecutablePathsOnly;SharedProgramsNotModified;PersistentUntilSafeCleanup"
+                : "NetworkGuard=CodexDedicatedExecutablePathsOnly;PersistentAcrossSessions");
+            bool guardUnavailable = false;
             try {
                 using (var policy = new WindowsGuardPolicy()) {
                     int count = 0;
@@ -209,6 +261,18 @@ namespace ChatGptVergeLauncher
                     policy.CheckAvailable(); Console.WriteLine("FirewallAvailableForCodexGuard=True");
                 }
             } catch (Exception error) { Console.WriteLine("FirewallAvailableForCodexGuard=UnknownOrFalse; " + error.Message); }
+            if (!RelaySession.UsesHosts && executableFound) {
+                try {
+                    var plan = GuardPlan.Create(executable);
+                    using (var guard = NetworkGuard.Open()) {
+                        Console.WriteLine("RequiredCodexGuardRuleCount=" + plan.Programs.Length * 2);
+                        Console.WriteLine("PersistentGuardStatus=" + (guard.IsReady(plan) ? "Ready" : "NeedsRepair"));
+                    }
+                } catch (Exception error) {
+                    guardUnavailable = true;
+                    Console.WriteLine("PersistentGuardStatus=Blocked; " + error.Message);
+                }
+            }
             Console.WriteLine("ChromiumDns=NoExternalResolution;QUIC=Disabled;WebRTC=DisableNonProxiedUDP");
             string manifest = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ProxyRuntime.ManifestName);
             Console.WriteLine("ProxyRuntimeManifestFound=" + File.Exists(manifest));
@@ -246,7 +310,12 @@ namespace ChatGptVergeLauncher
                 return 11;
             }
 
-            return File.Exists(helper) && File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, RelaySession.RelayName)) ? 0 : 12;
+            bool filesReady = File.Exists(helper) && File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ProxyRuntime.NodeHelper))
+                && File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ProxyRuntime.CliHelper))
+                && File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ProxyRuntime.PreloadName));
+            if (RelaySession.UsesHosts) filesReady &= File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, RelaySession.RelayName));
+            if (!filesReady) return 12;
+            return guardUnavailable ? 13 : 0;
         }
 
         private static bool HasArgument(string[] args, string expected)

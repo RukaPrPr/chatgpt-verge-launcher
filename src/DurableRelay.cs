@@ -11,8 +11,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using ChatGptVergeLauncher;
 
-[assembly: System.Reflection.AssemblyVersion("1.0.6.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.6.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.7.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.7.0")]
 
 // A fixed-destination, loopback-only byte relay. TLS remains end to end.
 internal static class DurableRelay

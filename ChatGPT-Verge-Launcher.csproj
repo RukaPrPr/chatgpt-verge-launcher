@@ -34,6 +34,10 @@
     <ErrorReport>prompt</ErrorReport>
     <WarningLevel>4</WarningLevel>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(LegacyHosts)' == 'true'">
+    <DefineConstants>$(DefineConstants);LEGACY_HOSTS</DefineConstants>
+    <OutputPath>bin\$(Configuration)\legacy-hosts\</OutputPath>
+  </PropertyGroup>
   <ItemGroup>
     <Reference Include="System" />
     <Reference Include="System.Core" />
@@ -59,8 +63,15 @@
   </ItemGroup>
   <ItemGroup>
     <None Include="assets\chatgpt-verge-rainbow-icon.ico" />
+    <None Include="README.md" Condition="'$(LegacyHosts)' != 'true'">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+  <Target Name="BuildDiagnostics" AfterTargets="Build">
+    <Csc Sources="@(Compile)" References="@(ReferencePath)" NoConfig="true" OutputAssembly="$(TargetDir)ChatGPT-Verge-Launcher-Diagnostics.exe" TargetType="Exe" Optimize="$(Optimize)" DefineConstants="$(DefineConstants)" Win32Icon="$(ApplicationIcon)" Win32Manifest="$(ApplicationManifest)" />
+    <ItemGroup><FileWrites Include="$(TargetDir)ChatGPT-Verge-Launcher-Diagnostics.exe" /></ItemGroup>
+  </Target>
   <Target Name="BuildControlProxy" AfterTargets="Build">
     <Csc Sources="src\ControlProxy.cs;src\ProxyRuntime.cs;src\ChildLifetime.cs;src\ProxyProcess.cs;src\ControlProxyHost.cs" References="@(ReferencePath)" NoConfig="true" OutputAssembly="$(TargetDir)ChatGPT-Verge-ControlProxy.exe" TargetType="Exe" Optimize="$(Optimize)" />
     <ItemGroup><FileWrites Include="$(TargetDir)ChatGPT-Verge-ControlProxy.exe" /></ItemGroup>
@@ -71,8 +82,8 @@
     <Copy SourceFiles="src\proxy-preload.cjs" DestinationFolder="$(TargetDir)" />
     <ItemGroup><FileWrites Include="$(TargetDir)ChatGPT-Verge-NodeProxy.exe;$(TargetDir)ChatGPT-Verge-CodexProxy.exe;$(TargetDir)proxy-preload.cjs" /></ItemGroup>
   </Target>
-  <Target Name="BuildDurableRelay" AfterTargets="Build">
-    <Csc Sources="src\DurableRelay.cs;src\LaunchLog.cs;src\RelayDiagnostics.cs" References="System.dll;System.Core.dll;System.Runtime.Serialization.dll" NoConfig="true" OutputAssembly="$(TargetDir)ChatGPT-DurableRelay.exe" TargetType="Exe" Optimize="$(Optimize)" />
+  <Target Name="BuildDurableRelay" AfterTargets="Build" Condition="'$(LegacyHosts)' == 'true'">
+    <Csc Sources="src\DurableRelay.cs;src\LaunchLog.cs;src\RelayDiagnostics.cs" References="System.dll;System.Core.dll;System.Runtime.Serialization.dll" NoConfig="true" OutputAssembly="$(TargetDir)ChatGPT-DurableRelay.exe" TargetType="Exe" Optimize="$(Optimize)" DefineConstants="LEGACY_HOSTS" />
     <ItemGroup><FileWrites Include="$(TargetDir)ChatGPT-DurableRelay.exe" /></ItemGroup>
   </Target>
 </Project>
